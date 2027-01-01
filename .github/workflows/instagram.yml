@@ -1,0 +1,224 @@
+name: Instagram
+
+on:
+  schedule:
+    - cron: "8,23,38,53 8-22 * * *"
+      timezone: "Asia/Kolkata"
+  push:
+    branches: [main]
+    paths: ["photos/**", "reels/**", "settings.json"]
+  release:
+    types: [published, edited]
+  workflow_dispatch:
+    inputs:
+      action:
+        description: "What to do"
+        type: choice
+        options:
+          - Check everything
+          - Post one now
+        default: Check everything
+      value:
+        description: "For Post one now, write the day: photos/2027-02/05"
+        default: ""
+
+concurrency:
+  group: instagram-${{ github.event_name != 'schedule' && inputs.action != 'Post one now' && github.run_id || 'main' }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  ROBOT_GIT: "1"
+
+jobs:
+  check:
+    name: Check the folders
+    if: github.event_name == 'push' || github.event_name == 'release' || inputs.action == 'Check everything'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          sparse-checkout: |
+            /robot/
+            /settings.json
+            *.txt
+          sparse-checkout-cone-mode: false
+      - run: python3 robot/robot.py packs
+        env:
+          GH_TOKEN: ${{ github.token }}
+      - run: |
+          python3 robot/robot.py report --strict > report.md || WRONG=1
+          cat report.md | tee -a "$GITHUB_STEP_SUMMARY"
+          exit ${WRONG:-0}
+      - if: always() && github.event_name == 'workflow_dispatch'
+        name: Check the Instagram connection
+        run: python3 robot/robot.py connection | tee -a "$GITHUB_STEP_SUMMARY"
+        shell: bash
+        env:
+          IG_TOKEN: ${{ secrets.IG_TOKEN }}
+
+  plan:
+    name: Is anything due?
+    if: github.event_name == 'schedule' || inputs.action == 'Post one now'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      issues: write
+    outputs:
+      id: ${{ steps.next.outputs.id }}
+      type: ${{ steps.next.outputs.type }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.ref_name }}
+          sparse-checkout: |
+            /robot/
+            /settings.json
+            *.txt
+          sparse-checkout-cone-mode: false
+      - if: inputs.action == 'Post one now' && inputs.value == ''
+        run: echo "Write what to post, like photos/2027-02/05" && exit 1
+      - name: Look for new packs
+        run: python3 robot/robot.py packs && bash robot/save.sh "List of packs" robot/packs.json
+        env:
+          GH_TOKEN: ${{ github.token }}
+      - id: next
+        run: python3 robot/robot.py next "$VALUE"
+        env:
+          VALUE: ${{ inputs.value }}
+      - name: Messages about the token and the next month
+        if: github.event_name == 'schedule'
+        continue-on-error: true
+        env:
+          IG_TOKEN: ${{ secrets.IG_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p /tmp/w && python3 robot/robot.py warnings /tmp/w
+          for f in /tmp/w/*.txt; do
+            [ -e "$f" ] || continue
+            tail -n +2 "$f" > /tmp/body.txt
+            bash robot/message.sh "$(head -n 1 "$f")" /tmp/body.txt
+          done
+          bash robot/save.sh "Token date" robot/token.json
+
+  remind:
+    name: Send a reminder
+    needs: plan
+    if: needs.plan.outputs.type == 'remind'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      issues: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.ref_name }}
+          sparse-checkout: |
+            /robot/
+            /settings.json
+            *.txt
+          sparse-checkout-cone-mode: false
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          ID: ${{ needs.plan.outputs.id }}
+        run: |
+          python3 robot/robot.py reminder "$ID" > /tmp/body.txt
+          bash robot/message.sh "Post by hand: $ID" /tmp/body.txt
+          python3 robot/robot.py done "$ID"
+          bash robot/save.sh "Reminder sent: $ID" robot/posted.json
+
+  host:
+    name: Put the files online
+    needs: plan
+    if: needs.plan.outputs.type == 'post'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+    outputs:
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.ref_name }}
+          sparse-checkout: |
+            /robot/
+            /settings.json
+            *.txt
+            /${{ needs.plan.outputs.id }}/
+          sparse-checkout-cone-mode: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - run: pip install -q pillow imageio-ffmpeg && python3 robot/robot.py prepare "$ID" "site/$GITHUB_RUN_ID"
+        env:
+          ID: ${{ needs.plan.outputs.id }}
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: site
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ready
+          path: site/${{ github.run_id }}
+          retention-days: 1
+          overwrite: true
+      - id: deploy
+        uses: actions/deploy-pages@v5
+
+  post:
+    name: Post to Instagram
+    needs: [plan, host]
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.ref_name }}
+          sparse-checkout: |
+            /robot/
+            /settings.json
+            *.txt
+          sparse-checkout-cone-mode: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: ready
+          path: /tmp/ready
+      - env:
+          IG_TOKEN: ${{ secrets.IG_TOKEN }}
+          ID: ${{ needs.plan.outputs.id }}
+          SITE: ${{ needs.host.outputs.url }}
+          MODE: ${{ inputs.action == 'Post one now' && '--now' || '--wait' }}
+        run: |
+          python3 robot/robot.py publish "$ID" /tmp/ready "${SITE%/}/$GITHUB_RUN_ID" "$MODE"
+          bash robot/save.sh "Posted: $ID" robot/posted.json
+
+  failed:
+    name: Tell me about a problem
+    needs: [plan, remind, host, post]
+    if: failure()
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          sparse-checkout: |
+            /robot/
+            /settings.json
+            *.txt
+          sparse-checkout-cone-mode: false
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          ID: ${{ needs.plan.outputs.id || 'plan' }}
+          LINK: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          echo "This did not post. Open the page below and read the line that starts with PROBLEM. $LINK" > /tmp/body.txt
+          bash robot/message.sh "Did not post: $ID" /tmp/body.txt
