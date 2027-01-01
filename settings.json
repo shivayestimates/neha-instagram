@@ -1,0 +1,24 @@
+{
+  "ai_label": true,
+  "instagram_username": "",
+  "times": {
+    "photos": {
+      "monday": "12:40 PM",
+      "tuesday": "12:10 PM",
+      "wednesday": "11:40 AM",
+      "thursday": "1:40 PM",
+      "friday": "12:10 PM",
+      "saturday": "10:10 AM",
+      "sunday": "3:40 PM"
+    },
+    "reels": {
+      "monday": "7:10 PM",
+      "tuesday": "6:40 PM",
+      "wednesday": "6:40 PM",
+      "thursday": "5:40 PM",
+      "friday": "7:40 PM",
+      "saturday": "7:40 PM",
+      "sunday": "9:40 AM"
+    }
+  }
+}
